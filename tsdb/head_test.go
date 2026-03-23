@@ -7933,7 +7933,6 @@ func TestHead_FastStartupStateFile(t *testing.T) {
 	require.Equal(t, 0, state.LastWALSegment, "LastWALSegment should remain 0")
 }
 
-
 func TestResourceAndScopeWALReplay(t *testing.T) {
 	dir := t.TempDir()
 	opts := newTestHeadDefaultOptions(1000, false)

@@ -158,6 +158,17 @@ func FeatureRegistry(fr features.Collector) func(*Manager) {
 	}
 }
 
+// SkipStartupWait configures the manager to skip the initial wait on startup.
+// This is useful for Prometheus in agent mode or serverless flavours of OTel's prometheusreceiver
+// which are sensitive to startup latencies.
+func SkipStartupWait() func(*Manager) {
+	return func(m *Manager) {
+		m.mtx.Lock()
+		defer m.mtx.Unlock()
+		m.skipStartupWait = true
+	}
+}
+
 // Manager maintains a set of discovery providers and sends each update to a map channel.
 // Targets are grouped by the target set name.
 type Manager struct {
@@ -195,6 +206,11 @@ type Manager struct {
 
 	// featureRegistry is used to track which service discovery providers are configured.
 	featureRegistry features.Collector
+
+	// skipStartupWait allows the discovery manager to skip the initial wait before sending updates
+	// to the channel. This is useful for Prometheus in agent mode or serverless flavours of OTel's prometheusreceiver
+	// which are sensitive to startup latencies.
+	skipStartupWait bool
 }
 
 // Providers returns the currently configured SD providers.
@@ -237,6 +253,8 @@ func (m *Manager) ApplyConfig(cfg map[string]Configs) error {
 	var (
 		wg           sync.WaitGroup
 		newProviders []*Provider
+		// triggerSync shows if we should trigger send to notify downstream of changes.
+		triggerSync bool
 	)
 	for _, prov := range m.providers {
 		// Cancel obsolete providers if it has no new subs and it has a cancel function.
@@ -251,6 +269,7 @@ func (m *Manager) ApplyConfig(cfg map[string]Configs) error {
 
 			prov.cancel()
 			prov.mu.RUnlock()
+			triggerSync = true // Trigger send to notify downstream of dropped targets
 			continue
 		}
 		prov.mu.RUnlock()
@@ -262,6 +281,7 @@ func (m *Manager) ApplyConfig(cfg map[string]Configs) error {
 
 		m.targetsMtx.Lock()
 		for s := range prov.subs {
+			triggerSync = true // Trigger send because this is an existing provider (reload)
 			refTargets = m.targets[poolKey{s, prov.name}]
 			// Remove obsolete subs' targets.
 			if _, ok := prov.newSubs[s]; !ok {
@@ -294,7 +314,7 @@ func (m *Manager) ApplyConfig(cfg map[string]Configs) error {
 	// See https://github.com/prometheus/prometheus/pull/8639 for details.
 	// This also helps making the downstream managers drop stale targets as soon as possible.
 	// See https://github.com/prometheus/prometheus/pull/13147 for details.
-	if len(m.providers) > 0 {
+	if triggerSync {
 		select {
 		case m.triggerSend <- struct{}{}:
 		default:
@@ -382,12 +402,39 @@ func (m *Manager) updater(ctx context.Context, p *Provider, updates chan []*targ
 	}
 }
 
+func (m *Manager) flushUpdates(ctx context.Context, timeout <-chan time.Time) {
+	m.metrics.SentUpdates.Inc()
+	select {
+	case m.syncCh <- m.allGroups():
+	case <-timeout:
+		m.metrics.DelayedUpdates.Inc()
+		m.logger.Debug("Discovery receiver's channel was full so will retry the next cycle")
+		select {
+		case m.triggerSend <- struct{}{}:
+		case <-ctx.Done():
+			return
+		default:
+		}
+	}
+}
+
 func (m *Manager) sender() {
 	ticker := time.NewTicker(m.updatert)
 	defer func() {
 		ticker.Stop()
 		close(m.syncCh)
 	}()
+
+	if m.skipStartupWait {
+		select {
+		case <-m.triggerSend:
+			m.flushUpdates(m.ctx, ticker.C)
+		case <-m.ctx.Done():
+			return
+		}
+		ticker.Reset(m.updatert)
+	}
+
 	for {
 		select {
 		case <-m.ctx.Done():
